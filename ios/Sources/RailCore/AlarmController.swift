@@ -8,6 +8,10 @@ public struct DeviceAlarm: Equatable, Sendable {
     public init(id: UUID, date: Date, ringing: Bool = false) {
         self.id = id; self.date = date; self.ringing = ringing
     }
+
+    fileprivate func matches(id: UUID?, date: Date) -> Bool {
+        !ringing && self.id == id && abs(self.date.timeIntervalSince(date)) < 1
+    }
 }
 
 @MainActor public protocol AlarmDriver {
@@ -43,6 +47,15 @@ public struct WakeSession: Codable, Sendable {
     public private(set) var isBusy = false
     public private(set) var status = String(localized: "Aucun réveil actif", bundle: .module)
     public private(set) var error: String?
+
+    /// A pending replacement may still have the previous trip’s alarm on the device.
+    public var verifiedAlarm: DeviceAlarm? {
+        guard let session, session.active, !session.stopRequested, session.pendingID == nil,
+              observed.count == 1, let alarm = observed.first,
+              alarm.matches(id: session.primaryID, date: session.desiredDate) else { return nil }
+        return alarm
+    }
+
     private let driver: any AlarmDriver
     private let persistence: any WakePersistence
 
@@ -84,12 +97,11 @@ public struct WakeSession: Codable, Sendable {
                 String(localized: "Réveil terminé — réactivation nécessaire", bundle: .module)
         } else if let pending = current.pendingID,
                   !observed.contains(where: { $0.ringing }),
-                  observed.contains(where: { $0.id == pending && !$0.ringing &&
-                      abs($0.date.timeIntervalSince(current.desiredDate)) < 1 }) {
+                  observed.contains(where: { $0.matches(id: pending, date: current.desiredDate) }) {
             // A crash between scheduling and persistence can be recovered from the OS.
             for alarm in observed where alarm.id != pending { try driver.cancel(id: alarm.id) }
             observed = try driver.alarms().filter { current.alarmIDs.contains($0.id) }
-            guard observed.count == 1, observed.first?.id == pending else {
+            guard observed.count == 1, observed.first?.matches(id: pending, date: current.desiredDate) == true else {
                 throw WakeError.unverified
             }
             current.primaryID = pending
@@ -108,12 +120,11 @@ public struct WakeSession: Codable, Sendable {
             try persist(current)
             status = String(localized: "Alarme absente — réactivation nécessaire", bundle: .module)
         } else {
-            current.verifiedAt = .now
+            current.verifiedAt = verifiedAlarm == nil ? nil : .now
             try persist(current)
             if observed.count > 1 {
                 status = String(localized: "Plusieurs alarmes — arrêt ou modification nécessaire", bundle: .module)
-            } else if current.pendingID == nil,
-                      abs(observed[0].date.timeIntervalSince(current.desiredDate)) < 1 {
+            } else if current.verifiedAt != nil {
                 status = String(localized: "Programmation vérifiée", bundle: .module)
             } else {
                 status = String(localized: "Modification non appliquée — heure enregistrée conservée", bundle: .module)
@@ -128,22 +139,18 @@ public struct WakeSession: Codable, Sendable {
         defer { isBusy = false }
         error = nil
         do {
-            guard journey.issues.isEmpty,
-                  let stop = journey.stops.first(where: { $0.id == stopID }), stop.canArm else {
-                throw WakeError.blocked
+            func requestedDate(at instant: Date) throws -> Date {
+                let desired = try WakePolicy.alarmDate(for: journey, stopID: stopID, leadMinutes: leadMinutes, now: instant)
+                guard desired > instant || immediate else { throw WakeError.immediateConfirmation }
+                return desired > instant ? desired : instant.addingTimeInterval(5)
             }
-            if stop.source == "estimated" && !WakePolicy.hasRecentObservation(journey, now: now) {
-                throw WakeError.stale
-            }
-            let desired = try WakePolicy.desiredDate(arrival: stop.arrival, leadMinutes: leadMinutes)
-            guard desired > now || immediate else { throw WakeError.immediateConfirmation }
+            _ = try requestedDate(at: now)
             try await driver.authorize()
-            let schedulingNow = max(now, .now)
-            guard desired > schedulingNow || immediate else { throw WakeError.immediateConfirmation }
+            let desired = try requestedDate(at: max(now, .now))
             let previousIDs = session?.alarmIDs ?? []
             let current = WakeSession(generation: UUID(), journey: journey, stopID: stopID,
                                       leadMinutes: leadMinutes,
-                                      desiredDate: desired > schedulingNow ? desired : schedulingNow.addingTimeInterval(5),
+                                      desiredDate: desired,
                                       active: true, alarmIDs: previousIDs)
             try await replace(current)
         } catch {
@@ -174,21 +181,28 @@ public struct WakeSession: Codable, Sendable {
             }
         }
         try refresh()
-        guard session?.primaryID == newID, session?.pendingID == nil else {
+        guard verifiedAlarm?.id == newID else {
             throw WakeError.unverified
         }
         error = nil
     }
 
     public func apply(journey: Journey, now: Date = .now) async {
-        guard !isBusy, var current = session, current.active else { return }
+        guard !isBusy, session?.active == true else { return }
         isBusy = true
         defer { isBusy = false }
         do {
             try refresh()
-            guard session?.active == true, observed.count == 1,
-                  let existing = observed.first, !existing.ringing, existing.date > now else {
-                return // Never recreate a fired, stopped, missing, or already due alarm.
+            guard var current = session, let existing = verifiedAlarm, existing.date > now else { return }
+            if journey.id == current.journey.id, journey.observedAt == current.journey.observedAt,
+               let stop = current.stop, journey.stops.contains(stop),
+               WakePolicy.isEstimated(stop, in: journey, now: now) {
+                // A fresh download can repeat the same observation without extending its lifetime.
+                if let receipt = journey.receivedAt, receipt > (current.journey.receivedAt ?? .distantPast) {
+                    current.journey.receivedAt = receipt
+                    try persist(current)
+                }
+                return
             }
             guard WakePolicy.acceptUpdate(previous: current.journey, incoming: journey,
                                           stopID: current.stopID, now: now),
@@ -202,7 +216,6 @@ public struct WakeSession: Codable, Sendable {
                 status = String(localized: "Avance devenue impossible — confirmez une sonnerie immédiate", bundle: .module)
                 return // The feed does not establish that the station is still ahead.
             }
-            current = session ?? current
             current.journey = journey
             current.desiredDate = desired
             if abs(existing.date.timeIntervalSince(desired)) < 1 {

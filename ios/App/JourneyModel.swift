@@ -3,8 +3,8 @@ import Observation
 import RailCore
 
 @MainActor @Observable final class JourneyModel {
-    var feed: Feed?
-    private var trackedFeed: Feed?
+    private var feed: Feed?
+    private var latest: Journey?
     var showAlarmEditor = false
     var selected: Journey?
     var stopID = ""
@@ -35,13 +35,8 @@ import RailCore
         guard let session = alarm.session,
               session.journey.id != "synthetic-demo",
               session.active || !alarm.observed.isEmpty else { return nil }
-        return trackedFeed?.journeys.first { $0.id == session.journey.id }
-            ?? feed?.journeys.first { $0.id == session.journey.id }
-            ?? session.journey
-    }
-    var desired: Date? {
-        guard let stop else { return nil }
-        return try? WakePolicy.desiredDate(arrival: stop.arrival, leadMinutes: leadMinutes)
+        if let latest, latest.matches(session.journey, at: session.stopID) { return latest }
+        return session.journey
     }
 
     var serviceDate: String {
@@ -53,38 +48,18 @@ import RailCore
         return formatter.string(from: date)
     }
 
-    var filtered: [Journey] {
-        guard feedDate == serviceDate else { return [] }
-        let query = number.trimmingCharacters(in: .whitespacesAndNewlines)
-        return (feed?.journeys ?? []).filter {
-            query.isEmpty || $0.number.contains(query) ||
-                $0.stops.contains { $0.name.localizedStandardContains(query) } ||
-                ($0.untimedStops ?? []).contains { $0.name.localizedStandardContains(query) }
-        }.sorted { lhs, rhs in
-            let leftFuture = (lhs.stops.last?.arrival ?? .distantPast) > .now
-            let rightFuture = (rhs.stops.last?.arrival ?? .distantPast) > .now
-            if leftFuture != rightFuture { return leftFuture }
-            return lhs.departure < rhs.departure
-        }
+    var filtered: [(journey: Journey, stop: StationStop)] {
+        guard let feed, feedDate == serviceDate else { return [] }
+        return JourneyDisplay.search(feed.journeys, query: number, previous: selected, stopID: stopID)
     }
 
-    func select(_ journey: Journey) {
-        stopID = journey.selectedStopID(previous: selected, stopID: stopID)
+    func configure(_ journey: Journey, stopID: String) {
         selected = journey
-    }
-
-    func configure(_ journey: Journey, stopID: String? = nil) {
-        select(journey)
-        if let stopID { self.stopID = stopID }
+        self.stopID = stopID
         if let session = alarm.session, session.journey.id == journey.id {
             leadMinutes = session.leadMinutes
         }
         showAlarmEditor = true
-    }
-
-    func journey(id: String) -> Journey? {
-        if let trackedJourney, trackedJourney.id == id { return trackedJourney }
-        return feed?.journeys.first { $0.id == id }
     }
 
     func load() async {
@@ -92,6 +67,7 @@ import RailCore
         isLoading = true
         defer { isLoading = false }
         error = nil
+        var loaded: Feed?
         do {
             let requestedDate = serviceDate
             let incoming = try await via.load(serviceDate: requestedDate)
@@ -100,12 +76,12 @@ import RailCore
             feed = incoming
             feedDate = requestedDate
             error = incoming.error
-            if var update = incoming.journeys.first(where: { $0.id == selected?.id }) {
-                if update.position == nil {
-                    update.position = selected?.position
-                    update.positionObservedAt = selected?.positionObservedAt
+            loaded = incoming
+            if let selected {
+                let update = incoming.journeys.first { $0.id == selected.id }
+                if update != nil || requestedDate == selected.serviceDate {
+                    self.selected = selected.refreshed(with: update, at: stopID)
                 }
-                selected = update
             }
         } catch is CancellationError {
             return
@@ -113,20 +89,26 @@ import RailCore
             self.error = String(localized: "Actualisation impossible : \(String(error.localizedDescription))")
         }
         guard !Task.isCancelled else { return }
-        await updateActiveAlarm()
+        await updateActiveAlarm(using: loaded)
         await syncActivity()
     }
 
-    private func updateActiveAlarm() async {
+    private func updateActiveAlarm(using loaded: Feed? = nil) async {
         guard let started = alarm.session, TrackingPolicy.shouldFetch(started) else { return }
         do {
-            // Browsing another service date must not redirect the active alarm.
-            let activeFeed = try await via.load(serviceDate: started.journey.serviceDate)
+            // Multi-day services also appear on travel days after departure.
+            var incoming = loaded?.journeys.first { $0.id == started.journey.id }
+            if incoming == nil && (loaded == nil || feedDate != started.journey.serviceDate) {
+                let active = try await via.load(serviceDate: started.journey.serviceDate)
+                incoming = active.journeys.first { $0.id == started.journey.id }
+            }
             try Task.checkCancellation()
-            guard TrackingPolicy.mayApplyResponse(started: started, current: alarm.session),
-                  let update = activeFeed.journeys.first(where: { $0.id == started.journey.id }) else { return }
-            trackedFeed = activeFeed
-            if selected?.id == update.id { selected = update }
+            guard TrackingPolicy.mayApplyResponse(started: started, current: alarm.session) else { return }
+            let update = (trackedJourney ?? started.journey).refreshed(with: incoming, at: started.stopID)
+            latest = update
+            if let selected, selected.id == update.id {
+                self.selected = selected.refreshed(with: incoming, at: stopID)
+            }
             await alarm.apply(journey: update)
         } catch is CancellationError { return }
         catch { self.error = String(localized: "Suivi du réveil indisponible. L’heure enregistrée est conservée.") }
@@ -135,12 +117,11 @@ import RailCore
     func refreshForeground() async {
         alarm.reconcile()
         await load()
-        guard !Task.isCancelled else { return }
-        await syncActivity()
     }
 
     func syncActivity() async {
-        await activity.sync(alarm, warning: error != nil || alarm.error != nil)
+        let conflict = alarm.session.map { trackedJourney?.hasConflict(at: $0.stopID) == true } ?? false
+        await activity.sync(alarm, warning: conflict || error != nil || alarm.error != nil)
     }
 
     func reconcile() async {
@@ -152,24 +133,21 @@ import RailCore
         BackgroundRefresh.schedule(for: alarm.session)
     }
 
-    func refreshActiveJourney() async {
+    func runBackgroundRefresh() async {
+        // Resubmit first: iOS may expire this execution at any point.
+        scheduleBackground()
+        guard !Task.isCancelled else { return }
         alarm.reconcile()
         await updateActiveAlarm()
         guard !Task.isCancelled else { return }
         await syncActivity()
     }
 
-    func runBackgroundRefresh() async {
-        // Resubmit first: iOS may expire this execution at any point.
-        scheduleBackground()
-        guard !Task.isCancelled else { return }
-        await refreshActiveJourney()
-    }
-
     func activate(immediate: Bool = false) async {
         guard let selected, selected.id != "synthetic-demo" else { return }
         await alarm.activate(journey: selected, stopID: stopID,
                              leadMinutes: leadMinutes, immediate: immediate)
+        if alarm.error == nil { latest = nil }
         scheduleBackground()
         await syncActivity()
     }

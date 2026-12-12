@@ -24,38 +24,42 @@ func railServiceDate(_ value: String) -> String {
 
 struct TrainStatus: View {
     let journey: Journey
+    let stopID: String
     var body: some View {
         TimelineView(.periodic(from: .now, by: 30)) { context in
-            Label(JourneyDisplay.status(journey, now: context.date),
-                  systemImage: !journey.issues.isEmpty ? "exclamationmark.triangle" :
-                    JourneyDisplay.hasLiveEstimate(journey, now: context.date) ? "dot.radiowaves.left.and.right" : "clock")
+            let blocked = journey.hasConflict(at: stopID)
+            let live = JourneyDisplay.hasLiveEstimate(journey, stopID: stopID, now: context.date)
+            Label(JourneyDisplay.status(journey, stopID: stopID, now: context.date),
+                  systemImage: blocked ? "exclamationmark.triangle" :
+                    live ? "dot.radiowaves.left.and.right" : "clock")
                 .font(.caption.weight(.medium))
-                .foregroundStyle(!journey.issues.isEmpty ? Color("StatusWarning") :
-                    JourneyDisplay.hasLiveEstimate(journey, now: context.date) ? Color("StatusPositive") : Color("SecondaryText"))
+                .foregroundStyle(blocked ? Color("StatusWarning") :
+                    live ? Color("StatusPositive") : Color("SecondaryText"))
         }
     }
 }
 
 struct TrainRow: View {
     let journey: Journey
+    let stop: StationStop
     @Environment(\.dynamicTypeSize) private var typeSize
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             AnyLayout(typeSize.isAccessibilitySize ? AnyLayout(VStackLayout(alignment: .leading, spacing: 8)) : AnyLayout(HStackLayout(alignment: .firstTextBaseline))) {
                 Text(String(localized: "Train \(String(journey.number))")).font(.headline)
                 if !typeSize.isAccessibilitySize { Spacer(minLength: 8) }
-                TrainStatus(journey: journey)
+                TrainStatus(journey: journey, stopID: stop.id)
             }
             Text("\(journey.origin) → \(journey.destination)")
                 .font(.subheadline).foregroundStyle(.primary)
                 .fixedSize(horizontal: false, vertical: true)
-            if let last = journey.stops.last {
-                TimelineView(.periodic(from: .now, by: 30)) { context in
-                    VStack(alignment: .leading, spacing: 4) {
-                        Text(String(localized: "Départ \(String(railTime(journey.departure, zone: journey.stops.first?.timeZone ?? "America/Toronto", includeDate: true)))"))
-                        Text("\(JourneyDisplay.isEstimated(last, in: journey, now: context.date) ? String(localized: "Estimée") : String(localized: "Prévue")) \(railTime(JourneyDisplay.arrival(last, in: journey, now: context.date), zone: last.timeZone, includeDate: true))")
-                    }.font(.caption).monospacedDigit().foregroundStyle(Color("SecondaryText"))
-                }
+            TimelineView(.periodic(from: .now, by: 30)) { context in
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(String(localized: "Départ \(String(railTime(journey.departure, zone: journey.stops.first?.timeZone ?? "America/Toronto", includeDate: true)))"))
+                    let estimated = WakePolicy.isEstimated(stop, in: journey, now: context.date)
+                    let time = railTime(estimated ? stop.arrival : stop.plannedArrival, zone: stop.timeZone, includeDate: true)
+                    Text("\(stop.name) · \(estimated ? String(localized: "Estimée") : String(localized: "Prévue")) \(time)")
+                }.font(.caption).monospacedDigit().foregroundStyle(Color("SecondaryText"))
             }
         }.padding(.vertical, 8)
             .alignmentGuide(.listRowSeparatorLeading) { _ in 0 }
@@ -64,11 +68,10 @@ struct TrainRow: View {
 }
 
 struct DataReceipt: View {
-    let feed: Feed?
     let loading: Bool
     var receivedAt: Date? = nil
     var body: some View {
-        if let receipt = receivedAt ?? feed?.receivedAt {
+        if let receipt = receivedAt {
             Text(loading ? String(localized: "Actualisation… · données du \(String(railTime(receipt, includeDate: true)))") :
                  String(localized: "Mis à jour à \(String(railTime(receipt, includeDate: true)))"))
                 .font(.caption).foregroundStyle(Color("SecondaryText"))
