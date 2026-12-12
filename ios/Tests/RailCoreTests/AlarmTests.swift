@@ -2,6 +2,20 @@ import Foundation
 import Testing
 @testable import RailCore
 
+extension Journey {
+    static func demo(now: Date = .now) -> Journey {
+        Journey(id: "synthetic-demo", number: "DÉMO", serviceDate: "Simulation",
+                origin: "Montréal", destination: "Québec", departure: now,
+                stops: [StationStop(id: "2", code: "QBEC", name: "Québec",
+                                    timeZone: "America/Toronto",
+                                    plannedArrival: now.addingTimeInterval(1200),
+                                    estimatedArrival: now.addingTimeInterval(1200),
+                                    source: .estimated,
+                                    canArm: true)],
+                position: nil, observedAt: now, receivedAt: now, issues: [], liveAvailable: true)
+    }
+}
+
 @MainActor final class MemoryStore: WakePersistence {
     var value: WakeSession?
     func load() throws -> WakeSession? { value }
@@ -80,7 +94,7 @@ import Testing
         #expect(driver.values.count == 1)
         for (index, shift) in [120.0, -60.0].enumerated() {
             trip.observedAt = now.addingTimeInterval(Double(index + 1))
-            trip.stops[0].arrival = now.addingTimeInterval(1200 + shift)
+            trip.stops[0].estimatedArrival = now.addingTimeInterval(1200 + shift)
             await controller.apply(journey: trip, now: now)
             #expect(driver.values.count == 1)
             #expect(driver.values[0].date == now.addingTimeInterval(300 + shift))
@@ -95,11 +109,11 @@ import Testing
         trip.id = "via:1:long-distance"
         trip.stops[0].timeZone = "America/Vancouver"
         trip.stops[0].plannedArrival = now.addingTimeInterval(4 * 86400)
-        trip.stops[0].arrival = trip.stops[0].plannedArrival
+        trip.stops[0].estimatedArrival = trip.stops[0].plannedArrival
         await controller.activate(journey: trip, stopID: "2", leadMinutes: 30, now: now)
         #expect(driver.values.first?.date == now.addingTimeInterval(4 * 86400 - 1800))
         trip.observedAt = now.addingTimeInterval(1)
-        trip.stops[0].arrival.addTimeInterval(3600)
+        trip.stops[0].estimatedArrival!.addTimeInterval(3600)
         await controller.apply(journey: trip, now: now)
         #expect(driver.values.count == 1)
         #expect(driver.values.first?.date == now.addingTimeInterval(4 * 86400 + 1800))
@@ -113,7 +127,7 @@ import Testing
         let original = driver.values
         driver.failSchedule = true
         trip.observedAt = now.addingTimeInterval(1)
-        trip.stops[0].arrival.addTimeInterval(120)
+        trip.stops[0].estimatedArrival!.addTimeInterval(120)
         await controller.apply(journey: trip, now: now)
         #expect(driver.values == original)
         #expect(controller.error != nil)
@@ -128,7 +142,7 @@ import Testing
         var replacement = original
         replacement.id = "another-train"
         replacement.stops[0].name = "Ottawa"
-        replacement.stops[0].arrival.addTimeInterval(3600)
+        replacement.stops[0].estimatedArrival!.addTimeInterval(3600)
         driver.failSchedule = true
         await controller.activate(journey: replacement, stopID: "2", leadMinutes: 30, now: now)
         #expect(controller.error != nil)
@@ -151,6 +165,57 @@ import Testing
         #expect(controller.session?.primaryID == driver.values.first?.id)
         #expect(controller.session?.pendingID == nil)
         #expect(driver.values.count == 1)
+    }
+
+    @Test func interruptedTrainChangeCannotAdoptThePreviousAlarm() async throws {
+        let driver = FakeDriver(), store = MemoryStore()
+        let controller = AlarmController(driver: driver, persistence: store)
+        await controller.activate(journey: Journey.demo(now: now), stopID: "2", leadMinutes: 15, now: now)
+        let original = driver.values
+
+        // The new trip was saved, but the app exited before scheduling its alarm.
+        var pending = try #require(store.value)
+        pending.journey.id = "another-train"
+        pending.journey.stops[0].name = "Ottawa"
+        pending.generation = UUID()
+        pending.primaryID = nil
+        pending.verifiedAt = nil
+        let newID = UUID()
+        pending.pendingID = newID
+        pending.alarmIDs.append(newID)
+        store.value = pending
+
+        let restored = AlarmController(driver: driver, persistence: store)
+        restored.reconcile()
+        #expect(restored.verifiedAlarm == nil)
+        #expect(store.value?.verifiedAt == nil)
+        var update = pending.journey
+        update.observedAt = now.addingTimeInterval(1)
+        update.stops[0].estimatedArrival!.addTimeInterval(120)
+        await restored.apply(journey: update, now: now)
+        #expect(driver.values == original)
+        #expect(store.value?.pendingID == newID)
+        restored.stop()
+        #expect(driver.values.isEmpty)
+    }
+
+    @Test func verificationRequiresThePrimaryAlarmAtItsRegisteredTime() async throws {
+        let driver = FakeDriver(), store = MemoryStore()
+        let controller = AlarmController(driver: driver, persistence: store)
+        await controller.activate(journey: Journey.demo(now: now), stopID: "2", leadMinutes: 15, now: now)
+        let primary = try #require(driver.values.first)
+        let other = DeviceAlarm(id: UUID(), date: primary.date)
+        store.value?.alarmIDs.append(other.id)
+        let restored = AlarmController(driver: driver, persistence: store)
+        driver.values = [other]
+        restored.reconcile()
+        #expect(restored.verifiedAlarm == nil)
+        driver.values = [DeviceAlarm(id: primary.id, date: primary.date.addingTimeInterval(60))]
+        restored.reconcile()
+        #expect(restored.verifiedAlarm == nil)
+        driver.values = [primary]
+        restored.reconcile()
+        #expect(restored.verifiedAlarm == primary)
     }
 
     @Test func interruptedReplacementNeverSilencesAnAlreadyRingingAlarm() async throws {
@@ -180,7 +245,7 @@ import Testing
         await controller.activate(journey: trip, stopID: "2", leadMinutes: 15, now: now)
         driver.failCancel = true
         trip.observedAt = now.addingTimeInterval(1)
-        trip.stops[0].arrival.addTimeInterval(120)
+        trip.stops[0].estimatedArrival!.addTimeInterval(120)
         await controller.apply(journey: trip, now: now)
         #expect(driver.values.count == 2)
         driver.failCancel = false
@@ -249,6 +314,27 @@ import Testing
         #expect(controller.session?.active == false)
     }
 
+    @Test func repeatingTheSameFreshEstimateKeepsTheVerifiedStatus() async throws {
+        let driver = FakeDriver(), store = MemoryStore()
+        let controller = AlarmController(driver: driver, persistence: store)
+        var trip = Journey.demo(now: now)
+        await controller.activate(journey: trip, stopID: "2", leadMinutes: 15, now: now)
+        let verified = controller.status
+        let original = try #require(controller.verifiedAlarm)
+        trip.receivedAt = now.addingTimeInterval(60)
+        await controller.apply(journey: trip, now: now.addingTimeInterval(60))
+        #expect(controller.status == verified)
+        let saved = try #require(store.value)
+        #expect(saved.primaryID == original.id)
+        #expect(saved.journey.receivedAt == trip.receivedAt)
+        #expect(WakePolicy.hasRecentObservation(saved.journey, now: now.addingTimeInterval(125)))
+        #expect(!WakePolicy.hasRecentObservation(saved.journey, now: now.addingTimeInterval(181)))
+        trip.stops[0].estimatedArrival?.addTimeInterval(120)
+        await controller.apply(journey: trip, now: now.addingTimeInterval(60))
+        #expect(controller.status != verified)
+        #expect(driver.values == [original])
+    }
+
     @Test func staleDuplicateWrongTripAndFallbackCannotMoveAlarm() async {
         let driver = FakeDriver(), store = MemoryStore()
         let controller = AlarmController(driver: driver, persistence: store)
@@ -256,14 +342,14 @@ import Testing
         await controller.activate(journey: trip, stopID: "2", leadMinutes: 15, now: now)
         let original = driver.values
         var update = trip
-        update.stops[0].arrival.addTimeInterval(500)
+        update.stops[0].estimatedArrival!.addTimeInterval(500)
         await controller.apply(journey: update, now: now)
         update.observedAt = now.addingTimeInterval(-301)
         await controller.apply(journey: update, now: now)
         update.observedAt = now.addingTimeInterval(1)
-        update.stops[0].source = "planned"
+        update.stops[0].source = .planned
         await controller.apply(journey: update, now: now)
-        update.stops[0].source = "estimated"
+        update.stops[0].source = .estimated
         update.id = "another-trip"
         await controller.apply(journey: update, now: now)
         #expect(driver.values == original)
@@ -294,12 +380,27 @@ import Testing
         let controller = AlarmController(driver: driver, persistence: store)
         let actualNow = Date.now
         var trip = Journey.demo(now: actualNow)
-        trip.stops[0].arrival = actualNow.addingTimeInterval(60.2)
+        trip.stops[0].estimatedArrival = actualNow.addingTimeInterval(60.2)
         driver.authorizationDelay = .milliseconds(400)
         await controller.activate(journey: trip, stopID: "2", leadMinutes: 1, now: actualNow)
         #expect(driver.values.isEmpty)
         #expect(controller.session == nil)
         #expect(controller.error == WakeError.immediateConfirmation.errorDescription)
+    }
+
+    @Test func estimateExpiringDuringAuthorizationKeepsPreviousAlarm() async throws {
+        let driver = FakeDriver(), store = MemoryStore()
+        let controller = AlarmController(driver: driver, persistence: store)
+        let start = Date.now
+        var trip = Journey.demo(now: start)
+        await controller.activate(journey: trip, stopID: "2", leadMinutes: 15, now: start)
+        let original = try #require(store.value)
+        trip.receivedAt = start.addingTimeInterval(-119.8)
+        driver.authorizationDelay = .milliseconds(400)
+        await controller.activate(journey: trip, stopID: "2", leadMinutes: 10, now: start)
+        #expect(controller.error == WakeError.stale.errorDescription)
+        #expect(store.value?.generation == original.generation)
+        #expect(driver.values.map(\.id) == original.alarmIDs)
     }
 
     @Test func staleReceiptCannotArm() async {

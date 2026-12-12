@@ -1,22 +1,6 @@
 {
   "sourceLanguage": "fr",
   "strings": {
-    "L’estimation n’est plus exploitable. L’heure prévue est affichée ; actualisez avant d’activer le réveil.": {
-      "localizations": {
-        "fr": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "L’estimation n’est plus exploitable. L’heure prévue est affichée ; actualisez avant d’activer le réveil."
-          }
-        },
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "The estimate is no longer usable. The scheduled time is shown; refresh before activating the alarm."
-          }
-        }
-      }
-    },
     "RailNap": {
       "localizations": {
         "fr": {
@@ -593,22 +577,6 @@
         }
       }
     },
-    "Les sources ne concordent pas pour cette desserte. L’activation du réveil reste bloquée tant que le conflit persiste.": {
-      "localizations": {
-        "fr": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Les sources ne concordent pas pour cette desserte. L’activation du réveil reste bloquée tant que le conflit persiste."
-          }
-        },
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "The sources disagree for this service. Alarm activation remains blocked until the conflict is resolved."
-          }
-        }
-      }
-    },
     "Réveil enregistré": {
       "localizations": {
         "fr": {
@@ -861,54 +829,6 @@
           "stringUnit": {
             "state": "translated",
             "value": "Wake me before"
-          }
-        }
-      }
-    },
-    "Ne manquez pas votre gare.": {
-      "localizations": {
-        "fr": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Ne manquez pas votre gare."
-          }
-        },
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Don’t miss your station."
-          }
-        }
-      }
-    },
-    "Choisissez votre train, votre gare et combien de minutes avant l’arrivée vous souhaitez être réveillé.": {
-      "localizations": {
-        "fr": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Choisissez votre train, votre gare et combien de minutes avant l’arrivée vous souhaitez être réveillé."
-          }
-        },
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Choose your train, your station and how many minutes before arrival you want to wake up."
-          }
-        }
-      }
-    },
-    "Choisir un train VIA": {
-      "localizations": {
-        "fr": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Choisir un train VIA"
-          }
-        },
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Choose a VIA train"
           }
         }
       }
@@ -1629,6 +1549,70 @@
           "stringUnit": {
             "state": "translated",
             "value": "Politique de confidentialité"
+          }
+        }
+      }
+    },
+    "Détails du conflit": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Conflict details"
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Détails du conflit"
+          }
+        }
+      }
+    },
+    "Horaire publié (VIA GTFS)": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Published schedule (VIA GTFS)"
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Horaire publié (VIA GTFS)"
+          }
+        }
+      }
+    },
+    "Suivi en direct (VIA)": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Live tracking (VIA)"
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Suivi en direct (VIA)"
+          }
+        }
+      }
+    },
+    "VIA ne confirme pas l’heure à cette gare. Réveil indisponible.": {
+      "localizations": {
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "VIA ne confirme pas l’heure à cette gare. Réveil indisponible."
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "VIA can’t confirm the time at this stop. Alarm unavailable."
           }
         }
       }

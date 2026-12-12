@@ -40,16 +40,22 @@ struct DashboardView: View {
             }
             .frame(maxWidth: .infinity, alignment: .leading)
 
-            WakeClock(alarms: model.alarm.observed, station: session.stop?.name ?? String(localized: "Votre gare"),
-                      zone: session.stop?.timeZone ?? "America/Toronto", leadMinutes: session.leadMinutes)
+            let ringing = model.alarm.observed.contains(where: { $0.ringing })
+            let verified = model.alarm.verifiedAlarm
+            if verified != nil || (ringing && session.pendingID == nil) {
+                WakeClock(alarms: model.alarm.observed, station: session.stop?.name ?? String(localized: "Votre gare"),
+                          zone: session.stop?.timeZone ?? "America/Toronto", leadMinutes: session.leadMinutes)
+            } else {
+                Text(String(localized: "Heure à vérifier")).font(.title.weight(.semibold))
+            }
 
             VStack(spacing: 6) {
-                Label(model.alarm.observed.contains(where: { $0.ringing }) ? String(localized: "Sonnerie en cours") : model.alarm.status,
-                      systemImage: model.alarm.observed.contains(where: { $0.ringing }) ? "alarm.waves.left.and.right" : "alarm")
+                Label(ringing ? String(localized: "Sonnerie en cours") : model.alarm.status,
+                      systemImage: ringing ? "alarm.waves.left.and.right" : "alarm")
                     .font(.footnote.weight(.medium))
                     .foregroundStyle(Color("WakeInk"))
                     .multilineTextAlignment(.center)
-                if model.alarm.observed.contains(where: { $0.ringing }) {
+                if ringing {
                     Button { Task { await model.stopAlarm() } } label: {
                         Label(String(localized: "Je suis réveillé · arrêter"), systemImage: "checkmark")
                             .frame(maxWidth: .infinity)
@@ -67,8 +73,7 @@ struct DashboardView: View {
                 }
                 .buttonStyle(WakePrimaryButtonStyle(compact: true))
                 .accessibilityIdentifier("manage-alarm")
-                if !model.alarm.observed.contains(where: { $0.ringing }),
-                   session.active || !model.alarm.observed.isEmpty {
+                if !ringing {
                     Button(String(localized: "Désactiver le réveil"), role: .destructive) {
                         Task { await model.stopAlarm() }
                     }
@@ -79,24 +84,24 @@ struct DashboardView: View {
                 }
             }
 
-            WakeArrivalSummary(journey: journey, stopID: session.stopID,
-                               registeredAlarm: model.alarm.observed.count == 1 ? model.alarm.observed.first : nil)
-
-            NavigationLink {
-                JourneyDashboard(model: model, fallback: journey)
-            } label: {
-                HStack {
-                    Label(String(localized: "Gares et position publiée"), systemImage: "tram")
-                    Spacer()
-                    Image(systemName: "chevron.right").font(.caption)
-                }.font(.subheadline)
-                    .frame(minHeight: 44)
+            if session.pendingID == nil {
+                WakeArrivalSummary(journey: journey, stopID: session.stopID, registeredAlarm: verified)
+                NavigationLink {
+                    JourneyDashboard(model: model, fallback: journey, stopID: session.stopID)
+                } label: {
+                    HStack {
+                        Label(String(localized: "Gares et position publiée"), systemImage: "tram")
+                        Spacer()
+                        Image(systemName: "chevron.right").font(.caption)
+                    }.font(.subheadline)
+                        .frame(minHeight: 44)
+                }
+                .foregroundStyle(Color("WakeInk"))
+                .accessibilityIdentifier("tracked-train-\(journey.number)")
             }
-            .foregroundStyle(Color("WakeInk"))
-            .accessibilityIdentifier("tracked-train-\(journey.number)")
 
             VStack(spacing: 8) {
-                DataReceipt(feed: nil, loading: model.isLoading, receivedAt: journey.receivedAt)
+                DataReceipt(loading: model.isLoading, receivedAt: journey.receivedAt)
                 if let message = model.activityMessage {
                     Label(message, systemImage: "lock.rectangle")
                         .font(.footnote).foregroundStyle(Color("StatusWarning"))
@@ -226,7 +231,7 @@ private struct WakeArrivalSummary: View {
                     JourneyDisplay.wakeProgress(departure: journey.departure, alarm: $0.date, now: context.date)
                 }
                 AnyLayout(typeSize.isAccessibilitySize ? AnyLayout(VStackLayout(alignment: .leading, spacing: 4)) : AnyLayout(HStackLayout())) {
-                    TrainStatus(journey: journey)
+                    TrainStatus(journey: journey, stopID: stopID)
                     if !typeSize.isAccessibilitySize { Spacer() }
                     if let progress {
                         Text(String(localized: "\(String(Int(progress * 100))) % du temps écoulé"))
@@ -247,7 +252,7 @@ private struct WakeArrivalSummary: View {
                             Text(railTime(journey.departure, zone: journey.stops.first?.timeZone ?? "America/Toronto", includeDate: true)).font(.subheadline).monospacedDigit()
                         }.frame(maxWidth: .infinity, alignment: .leading)
                         VStack(alignment: .leading, spacing: 3) {
-                            Text(JourneyDisplay.isEstimated(stop, in: journey, now: context.date) ? String(localized: "Arrivée estimée") : String(localized: "Arrivée prévue"))
+                            Text(WakePolicy.isEstimated(stop, in: journey, now: context.date) ? String(localized: "Arrivée estimée") : String(localized: "Arrivée prévue"))
                                 .font(.caption).foregroundStyle(Color("SecondaryText"))
                             Text(stop.name).font(.headline)
                             let arrival = JourneyDisplay.arrival(stop, in: journey, now: context.date)
@@ -267,22 +272,26 @@ private struct WakeArrivalSummary: View {
 struct JourneyDashboard: View {
     @Bindable var model: JourneyModel
     let fallback: Journey
+    let stopID: String
     @Environment(\.dynamicTypeSize) private var typeSize
-    private var journey: Journey { model.journey(id: fallback.id) ?? fallback }
+    private var journey: Journey {
+        guard let current = model.trackedJourney, current.matches(fallback, at: stopID) else { return fallback }
+        return current
+    }
 
     var body: some View {
         List {
             Section {
                 VStack(alignment: .leading, spacing: 12) {
-                    TrainStatus(journey: journey)
+                    TrainStatus(journey: journey, stopID: stopID)
                     Text("\(journey.origin) → \(journey.destination)")
                         .font(.title2.bold())
                     Text(railServiceDate(journey.serviceDate)).font(.subheadline).foregroundStyle(Color("SecondaryText"))
-                    if let last = journey.stops.first(where: { $0.id == model.alarm.session?.stopID }) ?? journey.stops.last {
+                    if let last = journey.stops.first(where: { $0.id == stopID }) {
                         TimelineView(.periodic(from: .now, by: 1)) { context in
                             let arrival = JourneyDisplay.arrival(last, in: journey, now: context.date)
                             VStack(alignment: .leading, spacing: 6) {
-                                Text(String(localized: "\(String(JourneyDisplay.isEstimated(last, in: journey, now: context.date) ? String(localized: "Arrivée estimée") : String(localized: "Arrivée prévue"))) à \(String(last.name))"))
+                                Text(String(localized: "\(String(WakePolicy.isEstimated(last, in: journey, now: context.date) ? String(localized: "Arrivée estimée") : String(localized: "Arrivée prévue"))) à \(String(last.name))"))
                                     .font(.subheadline).foregroundStyle(Color("SecondaryText"))
                                 if arrival > context.date {
                                     Text(arrival, style: .timer)
@@ -313,7 +322,7 @@ struct JourneyDashboard: View {
                                     .monospacedDigit()
                                     .fixedSize(horizontal: false, vertical: true)
                             }
-                            Text(JourneyDisplay.isEstimated(stop, in: journey, now: context.date) ?
+                            Text(WakePolicy.isEstimated(stop, in: journey, now: context.date) ?
                                  String(localized: "Estimée · horaire prévu \(String(railTime(stop.plannedArrival, zone: stop.timeZone, includeDate: true)))") : String(localized: "Horaire prévu"))
                                 .font(.caption).foregroundStyle(Color("SecondaryText"))
                         }.padding(.vertical, 4)
@@ -333,16 +342,16 @@ struct JourneyDashboard: View {
             }
             Section {
                 Button {
-                    model.configure(journey, stopID: model.alarm.session?.stopID)
+                    model.configure(journey, stopID: stopID)
                 } label: {
                     Label(String(localized: "Gérer le réveil"), systemImage: "alarm")
                         .frame(maxWidth: .infinity).padding(.vertical, 8)
                 }.buttonStyle(WakePrimaryButtonStyle())
-                if !journey.issues.isEmpty {
-                    Text(String(localized: "Les sources ne concordent pas pour cette desserte. L’activation du réveil reste bloquée tant que le conflit persiste."))
+                if journey.hasConflict(at: stopID) {
+                    Text(String(localized: "VIA ne confirme pas l’heure à cette gare. Réveil indisponible."))
                         .font(.footnote).foregroundStyle(Color("SecondaryText"))
                 }
-                DataReceipt(feed: nil, loading: model.isLoading, receivedAt: journey.receivedAt)
+                DataReceipt(loading: model.isLoading, receivedAt: journey.receivedAt)
             }
         }
         .scrollContentBackground(.hidden)

@@ -79,10 +79,9 @@ private actor FakeVIA: ViaTransport {
     }
 
     @Test(arguments: ["08:bad:00:00", "08::00:00", "241:00:00", "999999999999:00:00", "08:00:00:00", "08:60:00"])
-    func malformedGTFSClocksCannotBeReinterpreted(_ clock: String) {
-        #expect(throws: (any Error).self) {
-            try ViaTime.gtfs(day: Fixture.day, clock: clock, zone: "America/Toronto")
-        }
+    func malformedGTFSClocksCannotBeReinterpreted(_ clock: String) throws {
+        let service = try GTFSClock(day: Fixture.day, zone: "America/Toronto")
+        #expect(throws: ViaDataError.self) { try service.time(clock) }
     }
 
     @Test func malformedZIPFails() {
@@ -90,13 +89,22 @@ private actor FakeVIA: ViaTransport {
     }
 
     @Test func gtfsNoonAnchorHandlesDSTAndOvernight() throws {
-        #expect(try ViaTime.iso(ViaTime.gtfs(day: "2026-11-01", clock: "01:15:00", zone: "America/Toronto")) == "2026-11-01T06:15:00Z")
-        #expect(try ViaTime.iso(ViaTime.gtfs(day: "2026-03-08", clock: "25:10:00", zone: "America/Toronto")) == "2026-03-09T05:10:00Z")
+        #expect(try ViaTime.iso(GTFSClock(day: "2026-11-01", zone: "America/Toronto").time("01:15:00")) == "2026-11-01T06:15:00Z")
+        #expect(try ViaTime.iso(GTFSClock(day: "2026-03-08", zone: "America/Toronto").time("25:10:00")) == "2026-03-09T05:10:00Z")
     }
 
     @Test(arguments: ["&mdash;", "2026-11-01T01:15:00", "bad", "2026-09-22T11:00:00-05:00"])
     func neverGuessesTimestamp(_ value: String) {
         #expect(ViaTime.instant(value, zone: "America/Toronto") == nil)
+    }
+
+    @Test func fractionalObservationsExpireEvenWhenJustDownloaded() throws {
+        var live = try Fixture.live
+        live["20"]!.poll = "2026-09-22T12:55:10.500Z"
+        let trip = try Fixture.journey(live: live)
+        let stop = try #require(trip.stops.last)
+        #expect(WakePolicy.isEstimated(stop, in: trip, now: Fixture.now.addingTimeInterval(10.5)))
+        #expect(!WakePolicy.isEstimated(stop, in: trip, now: Fixture.now.addingTimeInterval(11)))
     }
 
     @Test func blocksServiceScheduleAndIdentityConflicts() throws {
@@ -111,6 +119,109 @@ private actor FakeVIA: ViaTransport {
         live = try Fixture.live
         live["20"]!.instance = "2026-09-21"
         #expect(try !Fixture.journey(live: live).liveAvailable)
+    }
+
+    @Test func conflictEvidenceIdentifiesArrivalAndDepartureAtTheAffectedStation() throws {
+        var live = try Fixture.live
+        live["20"]!.times[1].arrival?.scheduled = "2026-09-22T11:01:00-04:00"
+        live["20"]!.times[0].departure?.scheduled = "2026-09-22T08:02:00-04:00"
+        let trip = try Fixture.journey(live: live)
+        let arrival = try #require(trip.conflictDetails.first { $0.kind == "arrival" })
+        #expect(arrival.station == "Québec (QBEC) · America/Toronto")
+        #expect(arrival.scheduleValue == "2026-09-22T11:00:00-04:00")
+        #expect(arrival.liveValue == "2026-09-22T11:01:00-04:00")
+        let departure = try #require(trip.conflictDetails.first { $0.kind == "departure" })
+        #expect(departure.station?.contains("Montréal") == true)
+        #expect(departure.liveValue == "2026-09-22T08:02:00-04:00")
+        #expect(trip.conflictDetails.contains { $0.kind == "identityDeparture" })
+        #expect(trip.stops.allSatisfy { !$0.canArm })
+        let restored = try JSONDecoder().decode(Journey.self, from: JSONEncoder().encode(trip))
+        #expect(restored.conflictDetails == trip.conflictDetails)
+    }
+
+    @Test func serviceConflictEvidenceDistinguishesMissingDuplicateAndReorderedStations() throws {
+        var live = try Fixture.live
+        live["20"]!.times.append(LiveStop(code: "COTO"))
+        let unknown = try #require(Fixture.journey(live: live).conflictDetails.first { $0.kind == "unknownStops" })
+        #expect(unknown.station == "COTO")
+        #expect(unknown.scheduleValue == "MTRL → QBEC")
+        #expect(unknown.liveValue == "MTRL → QBEC → COTO")
+        live = try Fixture.live
+        live["20"]!.times.append(live["20"]!.times[1])
+        let duplicate = try #require(Fixture.journey(live: live).conflictDetails.first { $0.kind == "duplicateStops" })
+        #expect(duplicate.station == "QBEC")
+        live = try Fixture.live
+        live["20"]!.times.reverse()
+        let order = try #require(Fixture.journey(live: live).conflictDetails.first { $0.kind == "stopOrder" })
+        #expect(order.liveValue == "QBEC → MTRL")
+        #expect(try Fixture.journey().conflictDetails.isEmpty)
+    }
+
+    @Test(arguments: [0, 1, 71, 119, 120, 121, 180])
+    func smallEstimatedTimeOverlapsDoNotBlockAlarms(_ seconds: Int) throws {
+        var live = try Fixture.live
+        let arrival = ViaTime.instant("2026-09-22T11:15:00-04:00")!
+        live["20"]!.times[1].departure = LiveEvent(estimated:
+            JourneyConflict.scheduledTime(arrival.addingTimeInterval(-Double(seconds)), zone: "America/Toronto"))
+        let trip = try Fixture.journey(live: live)
+        #expect(trip.stops.last?.canArm == (seconds <= 120))
+        #expect(trip.issues.contains("TEMPORAL_CONFLICT") == (seconds > 120))
+        #expect(trip.conflictDetails.contains { $0.kind == "estimatedOrder" } == (seconds > 120))
+        #expect(trip.stops.last?.estimatedArrival == arrival)
+        #expect(trip.stops.last?.arrival == arrival)
+    }
+
+    @Test func anImpossibleEstimateOnlyBlocksTheAffectedStop() throws {
+        var tables = try Fixture.tables
+        tables["stops"]!.append(["stop_id": "c", "stop_code": "STLA", "stop_name": "Saint-Lambert"])
+        tables["stop_times"]![1]["stop_sequence"] = "3"
+        tables["stop_times"]!.append(["trip_id": "t", "stop_id": "c", "stop_sequence": "2",
+                                     "arrival_time": "08:20:00", "departure_time": "08:21:00"])
+        let previous = try Fixture.journey(tables: tables)
+        var live = try Fixture.live
+        live["20"]!.poll = "2026-09-22T13:00:01Z"
+        live["20"]!.times.insert(LiveStop(code: "STLA",
+                                         arrival: LiveEvent(estimated: "2026-09-22T08:26:00-04:00"),
+                                         departure: LiveEvent(estimated: "2026-09-22T08:23:00-04:00")), at: 1)
+        let trip = try Fixture.journey(tables: tables, live: live)
+        #expect(trip.stops.map(\.canArm) == [false, false, true])
+        #expect(trip.conflictDetails.first?.station == "Saint-Lambert")
+        #expect(!WakePolicy.isEstimated(trip.stops[1], in: trip, now: Fixture.now))
+        #expect(JourneyDisplay.arrival(trip.stops[2], in: trip, now: Fixture.now) == ViaTime.instant("2026-09-22T15:15:00Z"))
+        #expect(WakePolicy.acceptUpdate(previous: previous, incoming: trip, stopID: "3", now: Fixture.now))
+        #expect(!WakePolicy.acceptUpdate(previous: previous, incoming: trip, stopID: "2", now: Fixture.now))
+        #expect(try WakePolicy.alarmDate(for: trip, stopID: "3", leadMinutes: 15, now: Fixture.now) ==
+                ViaTime.instant("2026-09-22T15:00:00Z"))
+        #expect(throws: WakeError.blocked) {
+            try WakePolicy.alarmDate(for: trip, stopID: "2", leadMinutes: 15, now: Fixture.now)
+        }
+
+        live["20"]!.times.reverse()
+        let ambiguous = try Fixture.journey(tables: tables, live: live)
+        #expect(ambiguous.stops.allSatisfy { !$0.canArm })
+        #expect(!WakePolicy.acceptUpdate(previous: previous, incoming: ambiguous, stopID: "3", now: Fixture.now))
+    }
+
+    @Test func liveTemporalConflictPreservesBothEstimates() throws {
+        var live = try Fixture.live
+        live["20"]!.times[1].departure = LiveEvent(estimated: "2026-09-22T11:12:00-04:00")
+        let trip = try Fixture.journey(live: live)
+        let conflict = try #require(trip.conflictDetails.first { $0.kind == "estimatedOrder" })
+        #expect(conflict.station == "Québec")
+        #expect(conflict.scheduleValue == nil)
+        #expect(conflict.liveValue == "2026-09-22T15:15:00Z → 2026-09-22T15:12:00Z")
+        #expect(trip.stops.allSatisfy { !$0.canArm })
+    }
+
+    @Test func olderSavedJourneysAndObservationIssuesStillHaveExplanations() throws {
+        var trip = try Fixture.journey()
+        trip.issues = ["OBSERVATION_REGRESSION", "UNORDERED_FORECAST"]
+        var object = try #require(JSONSerialization.jsonObject(with: JSONEncoder().encode(trip)) as? [String: Any])
+        object.removeValue(forKey: "conflicts")
+        let restored = try JSONDecoder().decode(Journey.self, from: JSONSerialization.data(withJSONObject: object))
+        #expect(restored.conflicts == nil)
+        #expect(restored.conflictDetails.map(\.code) == trip.issues)
+        #expect(restored.conflictDetails.allSatisfy { !$0.explanation.isEmpty })
     }
 
     @Test func duplicateIDsAndAmbiguousTripsAreNotArbitrated() throws {
@@ -152,7 +263,7 @@ private actor FakeVIA: ViaTransport {
         live["20"]!.times.removeFirst()
         let journey = try Fixture.journey(live: live)
         #expect(journey.issues.isEmpty)
-        #expect(journey.stops.first?.source == "planned")
+        #expect(journey.stops.first?.source == .planned)
         #expect(journey.stops.last?.arrival == ViaTime.instant("2026-09-22T15:15:00Z"))
         #expect(journey.stops.last?.canArm == true)
         live["20"]!.times.append(live["20"]!.times[0])
@@ -257,8 +368,8 @@ private actor FakeVIA: ViaTransport {
 
     @Test func missingAndStaleObservationUseLabelledSchedule() throws {
         var live = try Fixture.live; live["20"]!.poll = nil
-        #expect(try Fixture.journey(live: live).stops.last?.source == "planned")
-        #expect(try Fixture.journey(now: Fixture.now.addingTimeInterval(301)).stops.last?.source == "planned")
+        #expect(try Fixture.journey(live: live).stops.last?.source == .planned)
+        #expect(try Fixture.journey(now: Fixture.now.addingTimeInterval(301)).stops.last?.source == .planned)
     }
 
     @Test func observationsCannotRegressOrChangeETAAtSamePoll() throws {
@@ -310,7 +421,7 @@ private actor FakeVIA: ViaTransport {
         let second = try await offline.load(serviceDate: Fixture.day)
         #expect(second.journeys.first?.id == first.journeys.first?.id)
         #expect(second.receivedAt == first.receivedAt)
-        #expect(second.journeys.first?.stops.last?.source == "planned")
+        #expect(second.journeys.first?.stops.last?.source == .planned)
         #expect(second.error?.contains(String(localized: "Horaires sauvegardés sur l’iPhone : actualisation indisponible.", bundle: RailLocalization.bundle)) == true)
         await #expect(throws: (any Error).self) { try await offline.load(serviceDate: "2027-01-01") }
     }
@@ -321,7 +432,7 @@ private actor FakeVIA: ViaTransport {
         let client = ViaClient(transport: transport, clock: { Fixture.now })
         let feed = try await client.load(serviceDate: Fixture.day)
         #expect(feed.receivedAt == nil)
-        #expect(feed.journeys.first?.stops.last?.source == "planned")
+        #expect(feed.journeys.first?.stops.last?.source == .planned)
         #expect(feed.error != nil)
         await transport.disconnect()
         let cold = ViaClient(transport: transport)
@@ -334,7 +445,7 @@ private actor FakeVIA: ViaTransport {
         #expect(JourneyDisplay.hasLiveEstimate(trip, now: Fixture.now))
         #expect(JourneyDisplay.arrival(stop, in: trip, now: Fixture.now) == stop.estimatedArrival)
         let stale = Fixture.now.addingTimeInterval(121)
-        #expect(!JourneyDisplay.isEstimated(stop, in: trip, now: stale))
+        #expect(!WakePolicy.isEstimated(stop, in: trip, now: stale))
         #expect(JourneyDisplay.arrival(stop, in: trip, now: stale) == stop.plannedArrival)
         #expect(JourneyDisplay.status(trip, now: stale) == String(localized: "Suivi à actualiser", bundle: RailLocalization.bundle))
         trip.issues = ["SERVICE_CONFLICT"]
@@ -371,6 +482,6 @@ private actor FakeVIA: ViaTransport {
         for journey in feed.journeys where ["1", "2", "14", "15", "693"].contains(journey.number) {
             print("Long-distance: \(journey.number) · \(journey.serviceDate) · \(journey.origin) → \(journey.destination) · issues \(journey.issues)")
         }
-        print("Direct VIA smoke: \(feed.journeys.count) journeys; \(feed.journeys.filter { !$0.issues.isEmpty }.count) blocked; no backend.")
+        print("Direct VIA smoke: \(feed.journeys.count) journeys; \(feed.journeys.filter { $0.hasConflict(at: nil) }.count) blocked service-wide; no backend.")
     }
 }

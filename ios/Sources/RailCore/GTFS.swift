@@ -31,14 +31,8 @@ enum ViaTime {
         guard let value, value.range(of:
             #"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$"#,
             options: .regularExpression) != nil else { return nil }
-        let formatter = ISO8601DateFormatter()
-        formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        var parsed = formatter.date(from: value)
-        if parsed == nil {
-            formatter.formatOptions = [.withInternetDateTime]
-            parsed = formatter.date(from: value)
-        }
-        guard let parsed else { return nil }
+        let format = Date.ISO8601FormatStyle(includingFractionalSeconds: value.contains("."))
+        guard let parsed = try? format.parse(value) else { return nil }
         if let zone {
             guard let timeZone = TimeZone(identifier: zone) else { return nil }
             var offset = 0
@@ -53,30 +47,6 @@ enum ViaTime {
         return parsed
     }
 
-    static func gtfs(day: String, clock: String, zone: String) throws -> Date {
-        _ = try self.day(day)
-        guard let timeZone = TimeZone(identifier: zone) else {
-            throw ViaDataError.invalid(String(localized: "fuseau GTFS", bundle: .module))
-        }
-        guard clock.range(of: #"^\d{1,3}:\d{2}:\d{2}$"#, options: .regularExpression) != nil else {
-            throw ViaDataError.invalid(String(localized: "heure GTFS", bundle: .module))
-        }
-        let parts = clock.split(separator: ":").compactMap { Int($0) }
-        guard parts.count == 3, (0...240).contains(parts[0]),
-              (0..<60).contains(parts[1]), (0..<60).contains(parts[2]) else {
-            throw ViaDataError.invalid(String(localized: "heure GTFS", bundle: .module))
-        }
-        let formatter = DateFormatter()
-        formatter.locale = Locale(identifier: "en_US_POSIX")
-        formatter.calendar = Calendar(identifier: .gregorian)
-        formatter.timeZone = timeZone
-        formatter.dateFormat = "yyyy-MM-dd HH:mm:ss"
-        guard let noon = formatter.date(from: day + " 12:00:00") else {
-            throw ViaDataError.invalid(String(localized: "date GTFS", bundle: .module))
-        }
-        return noon.addingTimeInterval(Double((parts[0] - 12) * 3600 + parts[1] * 60 + parts[2]))
-    }
-
     // VIA's scheduled JSON occasionally includes seconds while GTFS publishes
     // minute-aligned clocks. Accept that same minute, never another minute.
     static func matchesSchedule(_ raw: String?, expected: Date, zone: String) -> Bool {
@@ -87,7 +57,38 @@ enum ViaTime {
         return actual == expected
     }
 
-    static func iso(_ value: Date) -> String { ISO8601DateFormatter().string(from: value) }
+    static func iso(_ value: Date) -> String { value.ISO8601Format() }
+}
+
+/// GTFS hours are offsets from local noon minus 12 hours, even on DST transitions.
+struct GTFSClock {
+    private let noon: Date
+
+    init(day: String, zone: String) throws {
+        guard let timeZone = TimeZone(identifier: zone) else {
+            throw ViaDataError.invalid(String(localized: "fuseau GTFS", bundle: .module))
+        }
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.calendar = Calendar(identifier: .gregorian)
+        formatter.timeZone = timeZone
+        formatter.dateFormat = "yyyy-MM-dd HH:mm:ss"
+        let localNoon = day + " 12:00:00"
+        guard let noon = formatter.date(from: localNoon), formatter.string(from: noon) == localNoon else {
+            throw ViaDataError.invalid(String(localized: "date GTFS", bundle: .module))
+        }
+        self.noon = noon
+    }
+
+    func time(_ clock: String) throws -> Date {
+        guard let parts = clock.wholeMatch(of: /([0-9]{1,3}):([0-9]{2}):([0-9]{2})/),
+              let hours = Int(parts.1), hours <= 240,
+              let minutes = Int(parts.2), minutes < 60,
+              let seconds = Int(parts.3), seconds < 60 else {
+            throw ViaDataError.invalid(String(localized: "heure GTFS", bundle: .module))
+        }
+        return noon.addingTimeInterval(Double((hours - 12) * 3600 + minutes * 60 + seconds))
+    }
 }
 
 enum CSV {
@@ -146,6 +147,7 @@ struct GTFSSchedule: Sendable {
     let exceptions: [String: String]
     let times: [String: [Row]]
     let codeCounts: [String: Int]
+    let lookbackDays: Int
 
     init(zip data: Data) throws {
         guard data.count <= 5_000_000 else { throw ViaDataError.tooLarge }
@@ -207,7 +209,10 @@ struct GTFSSchedule: Sendable {
         }
         exceptions = changes
         var groups: [String: [Row]] = [:]
-        for row in try table("stop_times") {
+        let stopTimes = try table("stop_times")
+        let hours = stopTimes.lazy.compactMap { $0["arrival_time"]?.split(separator: ":").first.flatMap { Int($0) } }
+        lookbackDays = (hours.filter { (0...240).contains($0) }.max() ?? 0) / 24 + 1
+        for row in stopTimes {
             let trip = try row.required("trip_id"), station = try row.required("stop_id")
             guard trips[trip] != nil, stations[station] != nil,
                   let sequence = Int(try row.required("stop_sequence")), sequence >= 0 else {
@@ -223,14 +228,19 @@ struct GTFSSchedule: Sendable {
         codeCounts = Dictionary(grouping: stations.values, by: { $0["stop_code"] ?? "" }).mapValues(\.count)
     }
 
-    func active(_ service: String, day: String) throws -> Bool {
+    func activeTrips(on day: String) throws -> [Row] {
         let instant = try ViaTime.day(day)
         let compact = day.replacingOccurrences(of: "-", with: "")
-        if let exception = exceptions[service + ":" + compact] { return exception == "1" }
-        guard let row = calendars[service] else { return false }
-        var calendar = Calendar(identifier: .gregorian); calendar.timeZone = .gmt
+        guard start <= compact && compact <= end else { throw ViaDataError.outsideHorizon }
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = .gmt
         let weekday = ["sunday", "monday", "tuesday", "wednesday", "thursday", "friday", "saturday"][calendar.component(.weekday, from: instant) - 1]
-        return try row.required("start_date") <= compact && compact <= row.required("end_date") && row[weekday] == "1"
+        return try trips.values.filter { trip in
+            let service = try trip.required("service_id")
+            if let exception = exceptions[service + ":" + compact] { return exception == "1" }
+            guard let row = calendars[service] else { return false }
+            return try row.required("start_date") <= compact && compact <= row.required("end_date") && row[weekday] == "1"
+        }
     }
 }
 
