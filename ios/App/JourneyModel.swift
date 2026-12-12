@@ -94,22 +94,26 @@ import RailCore
     }
 
     private func updateActiveAlarm(using loaded: Feed? = nil) async {
-        guard let started = alarm.session, TrackingPolicy.shouldFetch(started) else { return }
+        guard let started = alarm.session else { return }
         do {
             // Multi-day services also appear on travel days after departure.
             var incoming = loaded?.journeys.first { $0.id == started.journey.id }
             if incoming == nil && (loaded == nil || feedDate != started.journey.serviceDate) {
+                guard TrackingPolicy.shouldFetch(started) else { return }
                 let active = try await via.load(serviceDate: started.journey.serviceDate)
                 incoming = active.journeys.first { $0.id == started.journey.id }
             }
             try Task.checkCancellation()
-            guard TrackingPolicy.mayApplyResponse(started: started, current: alarm.session) else { return }
-            let update = (trackedJourney ?? started.journey).refreshed(with: incoming, at: started.stopID)
+            guard TrackingPolicy.mayApplyResponse(started: started, current: alarm.session),
+                  let displayed = trackedJourney else { return }
+            let update = displayed.refreshed(with: incoming, at: started.stopID)
             latest = update
             if let selected, selected.id == update.id {
                 self.selected = selected.refreshed(with: incoming, at: stopID)
             }
-            await alarm.apply(journey: update)
+            if TrackingPolicy.shouldFetch(alarm.session) {
+                await alarm.apply(journey: update)
+            }
         } catch is CancellationError { return }
         catch { self.error = String(localized: "Suivi du réveil indisponible. L’heure enregistrée est conservée.") }
     }
